@@ -33,14 +33,34 @@ def get_query_states(module: nn.Module, hidden_states: torch.Tensor) -> torch.Te
     """
     bsz, q_len, _ = hidden_states.shape
     num_heads = module.config.num_attention_heads
-    head_dim = module.head_dim
+    
+    # lyt_added: DeepSeek V3 uses MLA with different head dimensions
+    if hasattr(module, 'head_dim'):
+        # Standard attention (Llama, Mistral, etc.)
+        head_dim = module.head_dim
+    elif hasattr(module, 'q_head_dim'):
+        # DeepSeek V3 MLA: q_head_dim = qk_nope_head_dim + qk_rope_head_dim
+        head_dim = module.q_head_dim
+    else:
+        # Fallback: calculate from config
+        head_dim = module.config.hidden_size // num_heads
 
     if isinstance(module, Phi3Attention):
         qkv = module.qkv_proj(hidden_states)
         query_states = qkv[..., : num_heads * head_dim]
     elif hasattr(module, "q_proj"):
-        # Assume Llama-like attention layer
+        # Standard Llama-like attention layer
         query_states = module.q_proj(hidden_states)
+    elif hasattr(module, "q_a_proj") and hasattr(module, "q_b_proj"):
+        # lyt_added: DeepSeek V3 LoRA-based Q projection
+        # Q = q_b_proj(q_a_layernorm(q_a_proj(hidden_states)))
+        if hasattr(module, 'q_lora_rank') and module.q_lora_rank is not None:
+            q_latent = module.q_a_proj(hidden_states)
+            q_latent = module.q_a_layernorm(q_latent)
+            query_states = module.q_b_proj(q_latent)
+        else:
+            # Fallback to q_proj if no LoRA
+            query_states = module.q_proj(hidden_states) if hasattr(module, 'q_proj') else None
     else:
         raise NotImplementedError(f"Press not yet implemented for {module.__class__}.")
 

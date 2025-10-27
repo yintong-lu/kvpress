@@ -108,19 +108,67 @@ class ExpectedAttentionPress(ScorerPress):
             The covariance matrix of the queries after RoPE.
         """
         position_ids = torch.arange(q_len, q_len + self.n_future_positions).unsqueeze(0).to(mu.device)
-        head_dim = module.head_dim
-        cos, sin = module.rotary_emb(mu, position_ids)
-        cos, sin = cos[0], sin[0]
-        Id = torch.eye(head_dim, device=cos.device, dtype=cos.dtype)
-        P = torch.zeros((head_dim, head_dim), device=cos.device, dtype=cos.dtype)
-        P[head_dim // 2 :, : head_dim // 2], P[: head_dim // 2, head_dim // 2 :] = torch.eye(head_dim // 2), -torch.eye(
-            head_dim // 2
+        
+        # lyt_added: DeepSeek V3 MLA uses q_head_dim instead of head_dim
+        if hasattr(module, 'head_dim'):
+            head_dim = module.head_dim  # Standard attention (Llama, Mistral)
+        elif hasattr(module, 'q_head_dim'):
+            head_dim = module.q_head_dim  # DeepSeek V3 MLA
+        else:
+            # Fallback
+            head_dim = module.config.hidden_size // module.config.num_attention_heads
+        
+        # lyt_added: DeepSeek V3 rotary_emb has different signature
+        # DeepSeek: forward(self, x, seq_len=None) - seq_len must be scalar int
+        # Llama:    forward(self, x, position_ids) - position_ids is a tensor
+        import inspect
+        rotary_sig = inspect.signature(module.rotary_emb.forward)
+        if 'seq_len' in rotary_sig.parameters:
+            # DeepSeek style: needs scalar seq_len
+            max_position = position_ids.max().item()
+            cos, sin = module.rotary_emb(mu, seq_len=max_position)
+            # DeepSeek returns [seq_len, head_dim], need to slice to our positions
+            # Extract only the positions we need: [q_len : q_len + n_future_positions]
+            cos = cos[q_len : q_len + self.n_future_positions]
+            sin = sin[q_len : q_len + self.n_future_positions]
+        else:
+            # Llama style: needs position_ids tensor
+            cos, sin = module.rotary_emb(mu, position_ids)
+            cos, sin = cos[0], sin[0]  # Remove batch dimension
+        
+        # lyt_added: DeepSeek V3 MLA only applies RoPE to qk_rope_head_dim (64), not full q_head_dim (192)
+        # Use the actual RoPE dimension from cos/sin shape instead of head_dim
+        rope_dim = cos.shape[-1]  # This will be 64 for DeepSeek, head_dim for Llama
+        
+        # Construct rotation matrix
+        Id = torch.eye(rope_dim, device=cos.device, dtype=cos.dtype)
+        P = torch.zeros((rope_dim, rope_dim), device=cos.device, dtype=cos.dtype)
+        P[rope_dim // 2 :, : rope_dim // 2], P[: rope_dim // 2, rope_dim // 2 :] = torch.eye(rope_dim // 2), -torch.eye(
+            rope_dim // 2
         )
         R = cos.unsqueeze(1) * Id + sin.unsqueeze(1) * P
         R = R.mean(dim=0).to(mu.device)
-        mu = torch.matmul(mu, R.T)
-        if cov is not None:
-            cov = torch.matmul(R, torch.matmul(cov, R.T))
+        
+        # lyt_added: For DeepSeek MLA, only rotate the RoPE portion (last rope_dim dimensions)
+        if rope_dim < head_dim:
+            # DeepSeek MLA: q = [nope (128 dim), rope (64 dim)]
+            # Only apply rotation to the rope part
+            mu_nope, mu_rope = mu[..., :head_dim - rope_dim], mu[..., head_dim - rope_dim:]
+            mu_rope = torch.matmul(mu_rope, R.T)
+            mu = torch.cat([mu_nope, mu_rope], dim=-1)
+            
+            if cov is not None:
+                # For covariance, we need to handle the block structure
+                # cov is [batch, num_heads, head_dim, head_dim]
+                # Only rotate the rope x rope block (bottom-right)
+                cov_rope_rope = cov[..., head_dim - rope_dim:, head_dim - rope_dim:]
+                cov_rope_rope = torch.matmul(R, torch.matmul(cov_rope_rope, R.T))
+                cov[..., head_dim - rope_dim:, head_dim - rope_dim:] = cov_rope_rope
+        else:
+            # Standard attention (Llama): rotate全部
+            mu = torch.matmul(mu, R.T)
+            if cov is not None:
+                cov = torch.matmul(R, torch.matmul(cov, R.T))
         return mu, cov
 
     def score(
@@ -163,3 +211,27 @@ class ExpectedAttentionPress(ScorerPress):
         scores = F.pad(scores, (self.n_sink, 0), value=scores.max().item())
 
         return scores
+
+        # Compute scores
+        bsz, num_key_value_heads, q_len, d = keys.shape
+        num_key_value_groups = module.config.num_attention_heads // num_key_value_heads
+
+        keys = repeat_kv(keys, num_key_value_groups).transpose(2, 3)
+        scores = torch.matmul(mean_query.unsqueeze(2), keys).squeeze(2) / math.sqrt(d)
+        if self.use_covariance:
+            scores += torch.einsum("bhin, bhij, bhjn->bhn", keys, cov_query, keys) / d / 2
+        scores = F.softmax(scores, dim=-1)
+
+        # Average scores across groups
+        scores = scores.view(bsz, num_key_value_heads, num_key_value_groups, q_len)
+        scores = scores.mean(dim=2)
+
+        # Rescale scores by the norm of the values
+        if self.use_vnorm:
+            scores = (scores + self.epsilon) * values.norm(dim=-1)
+
+        # Add back the sink tokens. Use max score to make sure they are not pruned.
+        scores = F.pad(scores, (self.n_sink, 0), value=scores.max().item())
+
+        return scores
+

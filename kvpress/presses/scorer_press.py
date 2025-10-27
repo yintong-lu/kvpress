@@ -92,11 +92,23 @@ class ScorerPress(BasePress):
         # Get indices of KV pairs with the lowest scores
         k_len = keys.shape[2]
         n_kept = int(k_len * (1 - self.compression_ratio))
+        
+        print(f"lyt_debug [KV Compress] k_len={k_len}, n_kept={n_kept}, compression_ratio={self.compression_ratio:.1%}")
+        
         indices = scores.topk(n_kept, dim=-1).indices
-        indices = indices.unsqueeze(-1).expand(-1, -1, -1, module.head_dim)
+        
+        # lyt_added: DeepSeek V3 MLA has different head_dim for keys and values
+        # keys: [batch, num_heads, seq, q_head_dim=192]
+        # values: [batch, num_heads, seq, v_head_dim=128]
+        # Use actual dimensions instead of module.head_dim
+        keys_indices = indices.unsqueeze(-1).expand(-1, -1, -1, keys.shape[-1])
+        values_indices = indices.unsqueeze(-1).expand(-1, -1, -1, values.shape[-1])
 
         # Prune keys and values
-        keys = keys.gather(2, indices).contiguous()
-        values = values.gather(2, indices).contiguous()
+        keys = keys.gather(2, keys_indices).contiguous()
+        values = values.gather(2, values_indices).contiguous()
+
+        print(f"lyt_debug [KV Compress] keys shape: {keys.shape}, values shape: {values.shape}")
+        print(f"lyt_debug [KV Compress] actual removed: {k_len - keys.shape[2]} tokens ({(k_len - keys.shape[2])/k_len:.1%})")
 
         return keys, values

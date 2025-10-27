@@ -278,20 +278,42 @@ class KVPressTextGenerationPipeline(Pipeline):
             context_length, context_length + question_ids.shape[1], device=self.model.device
         ).unsqueeze(0)
 
+        print(f"\nlyt_debug ========== Generation Start ==========")
+        print(f"lyt_debug question_ids shape: {question_ids.shape}")
+        print(f"lyt_debug context_length: {context_length}")
+        print(f"lyt_debug max_new_tokens: {max_new_tokens}")
+        print(f"lyt_debug question text (first 200 chars): {self.tokenizer.decode(question_ids[0])[:200]}")
+
         # if the user doesn't provide a question, skip forward pass
-        outputs = self.model(
-            input_ids=question_ids.to(self.model.device),
-            past_key_values=cache,
-            position_ids=position_ids,
-            num_logits_to_keep=1,
-        )
+        # lyt_added: num_logits_to_keep not supported by all models (e.g., DeepSeek V3)
+        import inspect
+        forward_sig = inspect.signature(self.model.forward)
+        if 'num_logits_to_keep' in forward_sig.parameters:
+            outputs = self.model(
+                input_ids=question_ids.to(self.model.device),
+                past_key_values=cache,
+                position_ids=position_ids,
+                num_logits_to_keep=1,
+            )
+        else:
+            outputs = self.model(
+                input_ids=question_ids.to(self.model.device),
+                past_key_values=cache,
+                position_ids=position_ids,
+            )
 
         position_ids = position_ids[:, -1:] + 1
         generated_ids = [outputs.logits[0, -1].argmax()]
+        
+        print(f"lyt_debug first output logits shape: {outputs.logits.shape}")
+        print(f"lyt_debug first predicted token_id: {generated_ids[0].item()}")
+        print(f"lyt_debug first predicted token: '{self.tokenizer.decode([generated_ids[0]])}'")
 
         should_stop_token_ids = self.model.generation_config.eos_token_id
         if not isinstance(should_stop_token_ids, list):
             should_stop_token_ids = [should_stop_token_ids]
+        
+        print(f"lyt_debug EOS token IDs: {should_stop_token_ids}")
 
         for i in range(max_new_tokens - 1):
             outputs = self.model(
@@ -300,10 +322,19 @@ class KVPressTextGenerationPipeline(Pipeline):
                 position_ids=position_ids + i,
             )
             new_id = outputs.logits[0, -1].argmax()
+            
+            if i < 10:  # 只打印前10步，避免太多输出
+                print(f"lyt_debug [Step {i+1}] token_id={new_id.item()}, token='{self.tokenizer.decode([new_id])}'")
+            
             generated_ids.append(new_id)
+            
             if new_id.item() in should_stop_token_ids:
+                print(f"lyt_debug [Step {i+1}] Hit EOS token {new_id.item()}, stopping")
                 break
+        
         answer = self.tokenizer.decode(torch.stack(generated_ids), skip_special_tokens=True)
+        print(f"lyt_debug final generated text ({len(generated_ids)} tokens): {answer[:500]}")
+        print(f"lyt_debug ========== Generation End ==========\n")
         return answer
 
     def output_attentions(self, press: BasePress):

@@ -125,17 +125,34 @@ class BasePress:
         """
 
         hidden_states = kwargs["hidden_states"]
-        cache = kwargs["past_key_values"]
+        
+        # lyt_added: DeepSeek uses 'past_key_value' (singular), Llama uses 'past_key_values' (plural)
+        cache = kwargs.get("past_key_values") or kwargs.get("past_key_value")
+        if cache is None:
+            logger.warning_once(f"No cache found in kwargs. Available keys: {list(kwargs.keys())}")
+            return output
+        
         cache_layer = cache.layers[module.layer_idx]
         q_len = hidden_states.shape[1]
 
         # Don't compress after pre-filling
-        if kwargs["cache_position"][-1] > q_len:
+        # lyt_added: cache_position may not exist in older model implementations (e.g., DeepSeek V3)
+        cache_position = kwargs.get("cache_position")
+        if cache_position is not None and cache_position[-1] > q_len:
             return output
+        # If cache_position doesn't exist, check cache length instead
+        elif cache_position is None:
+            # For older models, check if we're in generation phase by comparing cache vs query length
+            current_cache_len = cache.get_seq_length() if hasattr(cache, 'get_seq_length') else 0
+            if current_cache_len > q_len:
+                # We're in generation phase (decoding), skip compression
+                return output
 
         keys, values = extract_keys_and_values(cache, module.layer_idx)
 
-        keys, values = self.compress(module, hidden_states, keys, values, output[1], kwargs)
+        # lyt_added: output[1] (attention weights) may not exist if output_attentions=False
+        attn_weights = output[1] if len(output) > 1 and output[1] is not None else None
+        keys, values = self.compress(module, hidden_states, keys, values, attn_weights, kwargs)
 
         if isinstance(cache, QuantizedCache):
             cache_layer._quantized_keys = cache_layer._quantize(keys, axis=cache_layer.axis_key)
@@ -182,11 +199,26 @@ class BasePress:
         hooks = []
         try:
             language_model = model.model.language_model if hasattr(model.model, "language_model") else model.model
+            
+            #  lyt_added: Check if model has shared rotary_emb (Llama-style) or per-layer (DeepSeek-style)
+            has_shared_rotary_emb = hasattr(language_model, 'rotary_emb')
+            
+            if not has_shared_rotary_emb:
+                logger.info(
+                    f"Model {type(language_model).__name__} uses per-layer rotary embeddings "
+                    f"(e.g., DeepSeek V3). Skipping rotary_emb assignment."
+                )
+            
             for layer in language_model.layers:
                 if isinstance(model, Gemma3ForConditionalGeneration) and layer.self_attn.is_sliding:
                     # Skip layers with sliding window attention, only for Gemma3
                     continue
-                layer.self_attn.rotary_emb = language_model.rotary_emb
+                
+                # lyt_added: Only assign shared rotary_emb if it exists (Llama models)
+                    # For DeepSeek-style models, each layer already has its own rotary_emb
+                if has_shared_rotary_emb:
+                    layer.self_attn.rotary_emb = language_model.rotary_emb
+                
                 hooks.append(layer.self_attn.register_forward_hook(self.forward_hook, with_kwargs=True))
             yield
         finally:

@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 import torch
-import yaml
+import yaml  # type: ignore[import-untyped]
 from benchmarks.needle_in_haystack.utils import insert_needle_in_haystack
 from datasets import load_dataset
 from evaluate_registry import DATASET_REGISTRY, PRESS_REGISTRY, SCORER_REGISTRY
@@ -20,10 +20,13 @@ from fire import Fire
 from tqdm import tqdm
 from transformers import Pipeline, pipeline
 
-from kvpress import ComposedPress, DuoAttentionPress, FinchPress, ObservedAttentionPress, ScorerPress, ThinKPress
-from kvpress.presses.decoding_press import DecodingPress
+from kvpress import ComposedPress, DuoAttentionPress, FinchPress, ObservedAttentionPress, ThinKPress
 
 logger = logging.getLogger(__name__)
+
+# Apply backward compatibility patches for transformers
+import cache_compatibility_patch  # noqa: F401 - Fix get_usable_length API
+import fp8_quantizer_hpu_patch  # noqa: F401 - Fix FP8 quantizer for HPU
 
 
 @dataclass
@@ -45,11 +48,6 @@ class EvaluationConfig:
     max_context_length: Optional[int] = None
     compress_questions: bool = False
     needle_depth: Optional[int] = None
-
-    # Decoding parameters
-    compression_interval: Optional[int] = None
-    target_size: Optional[int] = None
-    hidden_states_buffer_size: Optional[int] = None
 
     # Output and logging
     output_dir: str = "./results"
@@ -193,7 +191,7 @@ class EvaluationRunner:
         """
         self.config = config
         self.pipeline: Optional[Pipeline] = None  # Will be set by _setup_model_pipeline()
-        self.press: None | ScorerPress = None  # Will be set by _setup_press()
+        self.press = None  # Will be set by _setup_press()
         self.df: Optional[pd.DataFrame] = None  # Will be set by _load_dataset()
         self._setup_logging()
         self._setup_deterministic_seeds()
@@ -270,13 +268,6 @@ class EvaluationRunner:
             assert key_channel_compression_ratio is not None, "key_channel_compression_ratio must be set for ThinKPress"
             press.key_channel_compression_ratio = key_channel_compression_ratio
             logger.info(f"Set ThinKPress key_channel_compression_ratio to {key_channel_compression_ratio}")
-        elif isinstance(press, DecodingPress):
-            press.compression_interval = self.config.compression_interval or press.compression_interval
-            press.target_size = self.config.target_size or press.target_size
-            press.hidden_states_buffer_size = self.config.hidden_states_buffer_size or press.hidden_states_buffer_size
-            logger.info(
-                f"Set DecodingPress compression_interval to {self.config.compression_interval}, target_size to {self.config.target_size}, hidden_states_buffer_size to {self.config.hidden_states_buffer_size}"
-            )
         else:
             if hasattr(press, "compression_ratio"):
                 press.compression_ratio = compression_ratio
@@ -322,9 +313,7 @@ class EvaluationRunner:
             # FinchPress uses a delimiter token to separate context and question
             # So we need to update the tokenizer and the model embeddings.
             logger.info("FinchPress detected, updating model and tokenizer with delimiter token.")
-            self.press.update_model_and_tokenizer(
-                self.pipeline.model, self.pipeline.tokenizer
-            )  # type: ignore[attr-defined]
+            self.press.update_model_and_tokenizer(self.pipeline.model, self.pipeline.tokenizer)  # type: ignore[attr-defined]
             df["context"] = df["context"] + self.press.delimiter_token  # type: ignore[attr-defined, index]
 
         if self.config.compress_questions:
@@ -358,16 +347,66 @@ class EvaluationRunner:
                 pass
 
         logger.info(f"Loading model pipeline for: {model_name} on device: {device} with model_kwargs: {model_kwargs}")
-        pipeline_kwargs = {
-            "model": model_name,
-            "model_kwargs": model_kwargs,
-            "trust_remote_code": True,
-        }
-        if device == "auto":
-            pipeline_kwargs["device_map"] = "auto"
+        
+        # ==================== 动态裁剪：直接写死只加载2层 ====================
+        # 修改这个数字来改变层数，设为None则加载完整模型
+        FORCE_NUM_LAYERS = 6  # ← 只需要改这一个数字！
+        
+        if FORCE_NUM_LAYERS is not None:
+            logger.info(f"🔪 [HARDCODED] Forcing model to {FORCE_NUM_LAYERS} layers (hardcoded in evaluate.py)")
+            logger.info(f"   This prevents loading unnecessary checkpoint files from 1TB model")
+            
+            # 先加载config并修改层数
+            from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+            
+            config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+            original_layers = config.num_hidden_layers
+            logger.info(f"   Original config: {original_layers} layers")
+            
+            # 修改层数（只在内存中，不改原始文件）
+            config.num_hidden_layers = FORCE_NUM_LAYERS
+            logger.info(f"   Modified config: {FORCE_NUM_LAYERS} layers (in-memory only)")
+            
+            # 使用修改后的config加载模型
+            logger.info("   Loading model with pruned config...")
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name,
+                config=config,  # 关键：使用修改后的config
+                **model_kwargs,
+                trust_remote_code=True
+            )
+            
+            actual_layers = len(model.model.layers)
+            logger.info(f"✅ Model successfully loaded with {actual_layers} layers")
+            for i, layer in enumerate(model.model.layers):
+                mlp_type = type(layer.mlp).__name__ if hasattr(layer, 'mlp') else 'N/A'
+                logger.info(f"   Layer {i}: {mlp_type}")
+            
+            # 加载tokenizer
+            tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+            
+            # 创建pipeline（传入已加载的model对象）
+            from transformers import pipeline as hf_pipeline
+            self.pipeline = hf_pipeline(
+                "kv-press-text-generation",
+                model=model,
+                tokenizer=tokenizer,
+                device=device if device not in ["auto", None] else -1
+            )
         else:
-            pipeline_kwargs["device"] = device
-        self.pipeline = pipeline("kv-press-text-generation", **pipeline_kwargs)
+            # 原始逻辑：加载完整模型
+            logger.info("   Loading full model (FORCE_NUM_LAYERS is None)")
+            pipeline_kwargs = {
+                "model": model_name,
+                "model_kwargs": model_kwargs,
+                "trust_remote_code": True,
+            }
+            if device == "auto":
+                pipeline_kwargs["device_map"] = "auto"
+            else:
+                pipeline_kwargs["device"] = device
+            self.pipeline = pipeline("kv-press-text-generation", **pipeline_kwargs)
+        # ==================== 动态裁剪代码结束 ====================
 
         self.pipeline.model.eval()
         logger.info("Model pipeline loaded.")
@@ -379,54 +418,30 @@ class EvaluationRunner:
         """
 
         self.df["predicted_answer"] = None  # type: ignore[index]
+        df_context_grouped = self.df.groupby("context")  # type: ignore[union-attr]
+        assert all(
+            df_context_grouped["answer_prefix"].nunique() == 1
+        ), "Inconsistent 'answer_prefix' within the same context group detected."
 
-        if isinstance(self.press, DecodingPress):
-            logger.info("DecodingPress detected, running inference for each context-question pair.")
-            for index, row in tqdm(self.df.iterrows(), total=len(self.df), desc="Running Inference"):
-                context = row["context"]
-                question = row["question"]
-                answer_prefix = row["answer_prefix"]
-                max_new_tokens = self.config.max_new_tokens or row["max_new_tokens"]
-                output = self.pipeline(
-                    context,
-                    question=question,
-                    answer_prefix=answer_prefix,
-                    press=self.press,
-                    max_new_tokens=max_new_tokens,
-                    max_context_length=self.config.max_context_length,
-                )
-                self.df.loc[index, "predicted_answer"] = output["answer"]  # type: ignore[union-attr]
-                torch.cuda.empty_cache()  # Clear CUDA cache to free up memory
+        logger.info("Starting inference...")
+        for context, df_group in tqdm(df_context_grouped, total=self.df["context"].nunique(), desc="Running Inference"):  # type: ignore[union-attr]
+            questions = df_group["question"].to_list()
+            # Use max_new_tokens from config, or fallback to dataset's default for the task
+            max_new_tokens = self.config.max_new_tokens or df_group["max_new_tokens"].iloc[0]
+            answer_prefix = df_group["answer_prefix"].iloc[0]
 
-        else:
-            df_context_grouped = self.df.groupby("context")  # type: ignore[union-attr]
-            assert all(
-                df_context_grouped["answer_prefix"].nunique() == 1
-            ), "Inconsistent 'answer_prefix' within the same context group detected."
-
-            logger.info("Starting inference...")
-            for context, df_group in tqdm(
-                df_context_grouped, total=self.df["context"].nunique(), desc="Running Inference"
-            ):  # type: ignore[union-attr]
-                questions = df_group["question"].to_list()
-                # Use max_new_tokens from config, or fallback to dataset's default for the task
-                max_new_tokens = self.config.max_new_tokens or df_group["max_new_tokens"].iloc[0]
-                answer_prefix = df_group["answer_prefix"].iloc[0]
-
-                output = self.pipeline(  # type: ignore[misc]
-                    context,
-                    questions=questions,
-                    answer_prefix=answer_prefix,
-                    press=self.press,
-                    max_new_tokens=max_new_tokens,
-                    max_context_length=self.config.max_context_length,
-                )
-                self.df.loc[df_group.index, "predicted_answer"] = output["answers"]  # type: ignore[union-attr]
-                # Store the actual compression ratio used (if the press has one)
-                self.df.loc[df_group.index, "compression_ratio"] = (
-                    self.press.compression_ratio if self.press is not None else 0.0  # type: ignore[attr-defined]
-                )  # type: ignore[union-attr, attr-defined]
-                torch.cuda.empty_cache()  # Clear CUDA cache to free up memory
+            output = self.pipeline(  # type: ignore[misc]
+                context,
+                questions=questions,
+                answer_prefix=answer_prefix,
+                press=self.press,
+                max_new_tokens=max_new_tokens,
+                max_context_length=self.config.max_context_length,
+            )
+            self.df.loc[df_group.index, "predicted_answer"] = output["answers"]  # type: ignore[union-attr]
+            # Store the actual compression ratio used (if the press has one)
+            self.df.loc[df_group.index, "compression_ratio"] = self.press.compression_ratio if self.press is not None else 0.0  # type: ignore[union-attr, attr-defined]
+            torch.cuda.empty_cache()  # Clear CUDA cache to free up memory
 
         logger.info("Inference completed.")
 
@@ -442,9 +457,7 @@ class EvaluationRunner:
         if save_filename.exists():
             logger.warning(f"Results CSV already exists at {save_filename}. Overwriting.")
 
-        self.df[list(set(self.df.columns) - set(["context"]))].to_csv(
-            str(save_filename), index=False
-        )  # type: ignore[index]
+        self.df[list(set(self.df.columns) - set(["context"]))].to_csv(str(save_filename), index=False)  # type: ignore[index]
         logger.info(f"Results saved to {save_filename}")
 
     def _calculate_and_save_metrics(self, save_filename: Path):
@@ -466,6 +479,7 @@ class EvaluationRunner:
             json.dump(metrics, f, indent=4)  # Pretty print JSON
 
         logger.info(f"Metrics saved to {save_filename}")
+        logger.info(f"Average compression ratio: {self.df['compression_ratio'].mean():.2f}")  # type: ignore[index]
         logger.info(f"Metrics:\n{json.dumps(metrics, indent=2)}")
 
     def run_evaluation(self):
@@ -543,3 +557,4 @@ class CliEntryPoint:
 
 if __name__ == "__main__":
     Fire(CliEntryPoint)
+
